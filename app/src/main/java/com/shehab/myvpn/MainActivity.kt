@@ -17,16 +17,31 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
+    private data class AppEntry(
+        val packageName: String,
+        val label: String
+    )
+
+    companion object {
+        private const val PREFS_NAME = "vpn_prefs"
+        private const val KEY_EXCLUDED_APPS = "excluded_apps"
+    }
+
     private lateinit var statusText: TextView
     private lateinit var timerText: TextView
     private lateinit var connectButton: MaterialButton
+    private lateinit var excludedSummaryText: TextView
+    private lateinit var splitTunnelButton: MaterialButton
     private lateinit var logText: TextView
+
+    private val excludedApps = mutableSetOf<String>()
 
     private val timerHandler = Handler(Looper.getMainLooper())
     private val timerRunnable = object : Runnable {
@@ -72,7 +87,12 @@ class MainActivity : AppCompatActivity() {
         statusText = findViewById(R.id.statusText)
         timerText = findViewById(R.id.timerText)
         connectButton = findViewById(R.id.connectButton)
+        excludedSummaryText = findViewById(R.id.excludedSummaryText)
+        splitTunnelButton = findViewById(R.id.splitTunnelButton)
         logText = findViewById(R.id.logText)
+
+        excludedApps.addAll(loadExcludedApps())
+        updateExcludedSummary()
 
         connectButton.setOnClickListener {
             if (TunnelVpnService.isRunning) {
@@ -80,6 +100,10 @@ class MainActivity : AppCompatActivity() {
             } else {
                 checkNotificationAndConnect()
             }
+        }
+
+        splitTunnelButton.setOnClickListener {
+            showSplitTunnelDialog()
         }
 
         appendLog("التطبيق جاهز")
@@ -96,6 +120,122 @@ class MainActivity : AppCompatActivity() {
         unregisterReceiver(stateReceiver)
         timerHandler.removeCallbacks(timerRunnable)
         super.onStop()
+    }
+
+    private fun loadExcludedApps(): Set<String> {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getStringSet(KEY_EXCLUDED_APPS, emptySet())?.toSet() ?: emptySet()
+    }
+
+    private fun saveExcludedApps() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putStringSet(KEY_EXCLUDED_APPS, HashSet(excludedApps)).apply()
+    }
+
+    private fun updateExcludedSummary() {
+        val count = excludedApps.size
+        excludedSummaryText.text = when (count) {
+            0 -> "المستثناة حالياً: 0 تطبيق"
+            1 -> "المستثناة حالياً: تطبيق واحد"
+            2 -> "المستثناة حالياً: تطبيقان"
+            in 3..10 -> "المستثناة حالياً: $count تطبيقات"
+            else -> "المستثناة حالياً: $count تطبيقاً"
+        }
+    }
+
+    private fun showSplitTunnelDialog() {
+        splitTunnelButton.isEnabled = false
+        val currentExcluded = HashSet(excludedApps)
+
+        Thread {
+            try {
+                val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    packageManager.queryIntentActivities(
+                        queryIntent,
+                        PackageManager.ResolveInfoFlags.of(0L)
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    packageManager.queryIntentActivities(queryIntent, 0)
+                }
+
+                val seen = mutableSetOf<String>()
+                val apps = mutableListOf<AppEntry>()
+                for (info in resolveInfos) {
+                    val pkg = info.activityInfo?.packageName ?: continue
+                    if (pkg == packageName || !seen.add(pkg)) continue
+                    val label = try {
+                        info.loadLabel(packageManager)?.toString()?.trim().orEmpty()
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    apps.add(AppEntry(pkg, if (label.isNotEmpty()) label else pkg))
+                }
+
+                apps.sortWith(
+                    compareBy<AppEntry>(
+                        { !currentExcluded.contains(it.packageName) },
+                        { it.label.lowercase(Locale.getDefault()) }
+                    )
+                )
+
+                runOnUiThread {
+                    splitTunnelButton.isEnabled = true
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+
+                    if (apps.isEmpty()) {
+                        appendLog("لم يتم العثور على تطبيقات أخرى للاستثناء")
+                        return@runOnUiThread
+                    }
+
+                    val labels = apps.map { it.label }.toTypedArray()
+                    val checked = BooleanArray(apps.size) { index ->
+                        currentExcluded.contains(apps[index].packageName)
+                    }
+
+                    MaterialAlertDialogBuilder(this)
+                        .setTitle("اختر التطبيقات المستثناة")
+                        .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                            checked[which] = isChecked
+                        }
+                        .setPositiveButton("حفظ") { _, _ ->
+                            val updated = mutableSetOf<String>()
+                            for (i in apps.indices) {
+                                if (checked[i]) {
+                                    updated.add(apps[i].packageName)
+                                }
+                            }
+                            excludedApps.clear()
+                            excludedApps.addAll(updated)
+                            saveExcludedApps()
+                            updateExcludedSummary()
+                            appendLog("تم حفظ الاستثناءات (${excludedApps.size})")
+                            if (TunnelVpnService.isRunning) {
+                                appendLog("تنبيه: افصل وأعد الاتصال لتطبيق التغيير")
+                            }
+                        }
+                        .setNeutralButton("مسح الكل") { _, _ ->
+                            excludedApps.clear()
+                            saveExcludedApps()
+                            updateExcludedSummary()
+                            appendLog("تم مسح قائمة التطبيقات المستثناة")
+                            if (TunnelVpnService.isRunning) {
+                                appendLog("تنبيه: افصل وأعد الاتصال لتطبيق التغيير")
+                            }
+                        }
+                        .setNegativeButton("إلغاء", null)
+                        .show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    splitTunnelButton.isEnabled = true
+                    if (!isFinishing && !isDestroyed) {
+                        appendLog("تعذّر تحميل التطبيقات: ${e.message ?: "خطأ غير معروف"}")
+                    }
+                }
+            }
+        }.start()
     }
 
     private fun checkNotificationAndConnect() {
@@ -122,10 +262,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startVpnService() {
-        appendLog("جاري تشغيل الخدمة...")
+        val excludedList = ArrayList(excludedApps)
+        appendLog("جاري تشغيل الخدمة (المستثناة: ${excludedList.size})...")
         val intent = Intent(this, TunnelVpnService::class.java).apply {
             action = TunnelVpnService.ACTION_CONNECT
-            putStringArrayListExtra(TunnelVpnService.EXTRA_EXCLUDED_APPS, arrayListOf())
+            putStringArrayListExtra(TunnelVpnService.EXTRA_EXCLUDED_APPS, excludedList)
         }
         ContextCompat.startForegroundService(this, intent)
     }
